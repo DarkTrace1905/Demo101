@@ -1,0 +1,93 @@
+
+rooms = {
+    'Basement': {'North': 'Corridor', 'item': 'Wicks Bag'},
+    'Corridor': {'South': 'Basement', 'North': 'Hallway', 'West': 'Armory', 'East': 'Security Hub'},
+    'Security Hub': {'West': 'Corridor', 'item': 'Heavy Key'},
+    'Armory': {'East': 'Corridor', 'item': 'Tactical Vest'},
+    'Hallway': {'South': 'Corridor', 'North': 'Grand Staircase', 'West': 'Gallery', 'East': 'Lounge', 'item': 'Encrypted Tablet'},
+    'Gallery': {'East': 'Hallway', 'item': 'Custom Glock 34'},
+    'Lounge': {'West': 'Hallway', 'item': 'Gold Coin'},
+    'Grand Staircase': {'South': 'Hallway', 'North': 'Helipad', 'item': 'The Pencil'},
+    'Helipad': {'South': 'Grand Staircase', 'item': 'Boss'}
+}
+
+def start_game():
+    current_room = 'Basement'
+    inventory = []
+
+    # --- THE CONCIERGE GREETING ---
+    print("\n" + "="*50)
+    print("[ THE CONTINENTAL: RED CIRCLE PROTOCOL ]")
+    print("="*50)
+    print("Charon stands before you in the dim light of the basement.")
+    print("Charon: 'Good evening, Mr. Wick. It is a pleasure to see you again.'")
+    print("Charon: 'Your gear is buried here. The Adjudicator awaits on the roof.'")
+
+def start_game():
+    # ... (Assuming rooms, current_room, and inventory are defined above) ...
+
+    while True:
+        # 1. DISPLAY STATUS
+        print("\n" + "-"*50)
+        print(f"CURRENT LOCATION: [{current_room.upper()}]")
+        print(f"STATUS (Inventory): {inventory}")
+        print("-"*50)
+
+        # 2. SHOW OPTIONS (Simplified: No nested loop)
+        item_in_room = rooms[current_room].get('item')
+        print(f"TACTICAL OPTIONS:")
+        print(f" > Move: {', '.join([k for k in rooms[current_room] if k != 'item'])}")
+        
+        if item_in_room:
+            print(f" > Get: {item_in_room}")
+
+        # 3. PLAYER INPUT
+        user_input = input("\nCharon asks: 'What is your move, sir?' ").strip().title().split()
+        
+        if not user_input:
+            continue
+            
+        action = user_input[0]
+        target = " ".join(user_input[1:])
+
+        # 4. LOGIC PROCESSING (The "One Main Loop" approach)
+        print("\n" + "*"*30)
+
+        # Handle Movement
+        if action == 'Move':
+            # Special Shortcut Logic
+            if target == 'Secret Door' and current_room == 'Lounge' and 'Gold Coin' in inventory:
+                current_room = 'Helipad'
+                print(">> [ACTION] You present the coin. The hidden passage opens.")
+            
+            # Standard Movement Logic (Direct Dictionary Check)
+            elif target in rooms[current_room]:
+                current_room = rooms[current_room][target]
+                print(f">> [ACTION] Moving to the {current_room}...")
+            
+            else:
+                print(">> [ERROR] Charon: 'That path is blocked, sir.'")
+
+        # Handle Items
+        elif action == 'Get':
+            if item_in_room and target == item_in_room:
+                inventory.append(target)
+                rooms[current_room]['item'] = None
+                print(f">> [ACTION] Retrieved: {target}")
+            else:
+                print(">> [ERROR] That item is not here.")
+
+        # Handle Exit/Win/Loss Conditions
+        if current_room == 'Helipad':
+            print("\n*** FINAL CONFRONTATION: THE ADJUDICATOR ***")
+            if len(inventory) >= 7:
+                print("You stand before the Adjudicator, fully armed. MISSION ACCOMPLISHED.")
+            else:
+                print("You face the Adjudicator unprepared. GAME OVER.")
+            break 
+
+        elif action not in ['Move', 'Get']:
+            print(">> [ERROR] Invalid command. Use 'Move [Dir]' or 'Get [Item]'.")
+
+# Run the program
+start_game()

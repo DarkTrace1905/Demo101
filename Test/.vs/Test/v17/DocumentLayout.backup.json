@@ -1,0 +1,41 @@
+{
+  "Version": 1,
+  "WorkspaceRootPath": "C:\\Users\\jlope\\source\\repos\\Test\\",
+  "Documents": [
+    {
+      "AbsoluteMoniker": "D:0:0:{107B3D5F-6DAE-4833-B93A-55D885F3C623}|Test.pyproj|C:\\Users\\jlope\\source\\repos\\Test\\Test.py||{8B382828-6202-11D1-8870-0000F87579D2}",
+      "RelativeMoniker": "D:0:0:{107B3D5F-6DAE-4833-B93A-55D885F3C623}|Test.pyproj|solutionrelative:Test.py||{8B382828-6202-11D1-8870-0000F87579D2}"
+    }
+  ],
+  "DocumentGroupContainers": [
+    {
+      "Orientation": 0,
+      "VerticalTabListWidth": 256,
+      "DocumentGroups": [
+        {
+          "DockedWidth": 200,
+          "SelectedChildIndex": 0,
+          "Children": [
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "Test.py",
+              "DocumentMoniker": "C:\\Users\\jlope\\source\\repos\\Test\\Test.py",
+              "RelativeDocumentMoniker": "Test.py",
+              "ToolTip": "C:\\Users\\jlope\\source\\repos\\Test\\Test.py*",
+              "RelativeToolTip": "Test.py*",
+              "ViewState": "AgIAAAAAAAAAAAAAAAAAAAEAAAAxAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.002457|",
+              "WhenOpened": "2024-10-07T06:17:18.916Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{cce594b6-0c39-4442-ba28-10c64ac7e89f}"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
