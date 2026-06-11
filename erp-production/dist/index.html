@@ -1,0 +1,1774 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Bolt Production Flow</title>
+  <!-- PWA -->
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#1a1a1a">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Bolt PF">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+  <script src="lib/react.min.js"></script>
+  <script src="lib/react-dom.min.js"></script>
+  <script src="lib/babel.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #0d0d0d; color: white; margin: 0; }
+    .font-mono { font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace !important; }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: #1c1c1c; }
+    ::-webkit-scrollbar-thumb { background: #444444; border-radius: 3px; }
+    select option { background: #272727; color: white; }
+    @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.5; } }
+    .animate-pulse { animation: pulse 2s cubic-bezier(.4,0,.6,1) infinite; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useCallback, useContext, createContext, useMemo } = React;
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+const STATIONS = [
+  { id: 's1', label: '01', name: 'Substation 1',           description: 'Receive and inspect incoming materials',          color: '#3b82f6' },
+  { id: 's2', label: '02', name: 'Substation 2',           description: 'Cutting, forming, and processing materials',      color: '#f59e0b' },
+  { id: 's3', label: '03', name: 'Assembly',               description: 'Component assembly and sub-assembly',             color: '#8b5cf6' },
+  { id: 's4', label: '04', name: 'Software Checkout',      description: 'Software validation and system verification',     color: '#06b6d4' },
+  { id: 's5', label: '05', name: 'Quality Control',        description: 'Inspection, testing, and validation',             color: '#ef4444' },
+  { id: 's6', label: '06', name: 'Quality Issues',         description: 'Rework and resolution of identified defects',     color: '#f97316' },
+  { id: 's7', label: '07', name: 'Packaging & Dispatch',   description: 'Final packaging and shipping preparation',        color: '#10b981' },
+];
+
+// ─── Time Utils ───────────────────────────────────────────────────────────────
+function fmtDuration(mins) {
+  if (mins === null || mins === undefined || isNaN(mins)) return '--';
+  if (mins < 0) mins = 0;
+  if (mins < 1) return `${Math.round(mins * 60)}s`;
+  if (mins < 60) {
+    const m = Math.floor(mins), s = Math.round((mins - m) * 60);
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+  return `${Math.floor(mins / 60)}h ${Math.round(mins % 60)}m`;
+}
+function liveDurMins(at, now) {
+  if (!at || !now) return 0;
+  return Math.max(0, (now - new Date(at)) / 60000);
+}
+function fmtTime(iso) {
+  if (!iso) return '--';
+  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+function fmtDT(iso) {
+  if (!iso) return '--';
+  return new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+function isToday(iso) {
+  if (!iso) return false;
+  const d = new Date(iso), t = new Date();
+  return d.getFullYear() === t.getFullYear() && d.getMonth() === t.getMonth() && d.getDate() === t.getDate();
+}
+function load(key, def) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? def; } catch { return def; }
+}
+
+// ─── Context ─────────────────────────────────────────────────────────────────
+const Ctx = createContext(null);
+
+function ERPProvider({ children }) {
+  const [units, setUnits] = useState(() => load('erp_units', []));
+  const [employees, setEmployees] = useState(() => load('erp_employees', []));
+  const [qualityIssues, setQualityIssues] = useState(() => load('erp_qi', []));
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => { const id = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(id); }, []);
+  useEffect(() => { localStorage.setItem('erp_units', JSON.stringify(units)); }, [units]);
+  useEffect(() => { localStorage.setItem('erp_employees', JSON.stringify(employees)); }, [employees]);
+  useEffect(() => { localStorage.setItem('erp_qi', JSON.stringify(qualityIssues)); }, [qualityIssues]);
+  const [qcAssignments, setQcAssignments] = useState(() => load('erp_qca', {}));
+  useEffect(() => { localStorage.setItem('erp_qca', JSON.stringify(qcAssignments)); }, [qcAssignments]);
+
+  const addUnit = useCallback(({ unitNumber, productType, priority = 'normal', notes = '' }) => {
+    const ts = new Date().toISOString();
+    setUnits(p => [...p, { id: `u${Date.now()}`, unitNumber, productType, priority, notes, status: 'in_progress', currentStation: 's1', stationHistory: [{ stationId: 's1', arrivedAt: ts, departedAt: null, duration: null }], createdAt: ts, completedAt: null }]);
+  }, []);
+
+  const moveUnit = useCallback((unitId, toId) => {
+    const ts = new Date().toISOString();
+    setUnits(p => p.map(u => {
+      if (u.id !== unitId) return u;
+      const history = u.stationHistory.map((r, i) => {
+        if (i !== u.stationHistory.length - 1 || r.departedAt) return r;
+        return { ...r, departedAt: ts, duration: Math.round((new Date(ts) - new Date(r.arrivedAt)) / 60000 * 100) / 100 };
+      });
+      if (toId === 'completed') return { ...u, status: 'completed', currentStation: null, stationHistory: history, completedAt: ts };
+      const st = STATIONS.find(s => s.id === toId);
+      return { ...u, currentStation: toId, stationHistory: [...history, { stationId: toId, stationName: st?.name, arrivedAt: ts, departedAt: null, duration: null }] };
+    }));
+  }, []);
+
+  const deleteUnit = useCallback(id => setUnits(p => p.filter(u => u.id !== id)), []);
+  const clearAll = useCallback(() => { setUnits([]); setEmployees([]); setQualityIssues([]); setQcAssignments({}); }, []);
+
+  const addEmployee = useCallback(({ name, employeeId, role = 'Operator' }) => {
+    setEmployees(p => [...p, { id: `e${Date.now()}`, name, employeeId, role, status: 'clocked_out', currentStation: null, timeRecords: [] }]);
+  }, []);
+
+  const clockIn = useCallback((empId, stationId) => {
+    const st = STATIONS.find(s => s.id === stationId);
+    setEmployees(p => p.map(e => {
+      if (e.id !== empId || e.status === 'clocked_in') return e;
+      return { ...e, status: 'clocked_in', currentStation: stationId, timeRecords: [...e.timeRecords, { id: `tr${Date.now()}`, clockIn: new Date().toISOString(), clockOut: null, stationId, stationName: st?.name ?? '', duration: null }] };
+    }));
+  }, []);
+
+  const clockOut = useCallback(empId => {
+    const ts = new Date().toISOString();
+    setEmployees(p => p.map(e => {
+      if (e.id !== empId || e.status === 'clocked_out') return e;
+      const records = e.timeRecords.map((r, i) => {
+        if (i !== e.timeRecords.length - 1 || r.clockOut) return r;
+        return { ...r, clockOut: ts, duration: Math.round((new Date(ts) - new Date(r.clockIn)) / 60000 * 100) / 100 };
+      });
+      return { ...e, status: 'clocked_out', currentStation: null, timeRecords: records };
+    }));
+  }, []);
+
+  const deleteEmployee = useCallback(id => setEmployees(p => p.filter(e => e.id !== id)), []);
+
+  const addQualityIssue = useCallback(data => {
+    setQualityIssues(p => [...p, { id: `qi${Date.now()}`, ...data, createdAt: new Date().toISOString() }]);
+  }, []);
+  const updateQualityIssue = useCallback((id, patch) => {
+    setQualityIssues(p => p.map(q => q.id === id ? { ...q, ...patch } : q));
+  }, []);
+  const deleteQualityIssue = useCallback(id => setQualityIssues(p => p.filter(q => q.id !== id)), []);
+  const assignQCInspector = useCallback((unitId, inspectorName) => {
+    setQcAssignments(prev => ({ ...prev, [unitId]: { inspectorName, assignedAt: new Date().toISOString() } }));
+  }, []);
+  const clearQCAssignment = useCallback(unitId => {
+    setQcAssignments(prev => { const n = { ...prev }; delete n[unitId]; return n; });
+  }, []);
+
+  return (
+    <Ctx.Provider value={{ STATIONS, units, employees, qualityIssues, qcAssignments, now, addUnit, moveUnit, deleteUnit, clearAll, addEmployee, clockIn, clockOut, deleteEmployee, addQualityIssue, updateQualityIssue, deleteQualityIssue, assignQCInspector, clearQCAssignment }}>
+      {children}
+    </Ctx.Provider>
+  );
+}
+
+function useERP() {
+  const c = useContext(Ctx);
+  if (!c) throw new Error('ERPProvider required');
+  return c;
+}
+
+// ─── Shared UI ───────────────────────────────────────────────────────────────
+function Modal({ title, onClose, children, wide }) {
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.75)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }} onClick={onClose}>
+      <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', padding: '24px', width: '100%', maxWidth: wide ? '640px' : '448px', maxHeight: '90vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+          <h3 style={{ fontWeight: '600', fontSize: '17px', color: '#f5f5f5', margin: 0 }}>{title}</h3>
+          <button onClick={onClose} style={{ width: '28px', height: '28px', borderRadius: '8px', background: '#272727', color: '#737373', border: 'none', cursor: 'pointer', fontSize: '18px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>×</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Btn({ onClick, color = '#5a5a5a', textColor = 'white', children, disabled, small, outline }) {
+  const bg = outline ? `${color}15` : color;
+  const tc = outline ? color : textColor;
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      style={{ background: bg, color: tc, border: 'none', borderRadius: '8px', padding: small ? '5px 10px' : '8px 16px', fontSize: small ? '11px' : '13px', fontWeight: '500', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.45 : 1 }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <div style={{ marginBottom: '14px' }}>
+      <label style={{ display: 'block', fontSize: '11px', fontWeight: '500', textTransform: 'uppercase', letterSpacing: '.05em', color: '#737373', marginBottom: '6px' }}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+function Input({ value, onChange, placeholder, type = 'text' }) {
+  return <input type={type} value={value} onChange={onChange} placeholder={placeholder} style={{ width: '100%', background: '#272727', border: '1px solid #3a3a3a', borderRadius: '8px', padding: '8px 12px', fontSize: '13px', color: '#f5f5f5', outline: 'none' }} />;
+}
+
+function Sel({ value, onChange, children }) {
+  return <select value={value} onChange={onChange} style={{ width: '100%', background: '#272727', border: '1px solid #3a3a3a', borderRadius: '8px', padding: '8px 12px', fontSize: '13px', color: '#f5f5f5', outline: 'none' }}>{children}</select>;
+}
+
+// ─── Dashboard ───────────────────────────────────────────────────────────────
+function Dashboard({ setPage }) {
+  const { units, employees, now } = useERP();
+  const inProg = units.filter(u => u.status === 'in_progress');
+  const done = units.filter(u => u.status === 'completed');
+  const active = employees.filter(e => e.status === 'clocked_in');
+  const avgCycle = done.length ? done.reduce((s, u) => s + (new Date(u.completedAt) - new Date(u.createdAt)) / 60000, 0) / done.length : null;
+
+  const recent = [];
+  for (const u of units) for (const r of u.stationHistory) if (r.departedAt) recent.push({ u, r });
+  recent.sort((a, b) => new Date(b.r.departedAt) - new Date(a.r.departedAt));
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+      {/* Stats */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(160px,1fr))', gap: '12px' }}>
+        {[
+          { label: 'In Production', val: inProg.length, color: '#60a5fa' },
+          { label: 'Completed', val: done.length, color: '#34d399' },
+          { label: 'Avg Cycle Time', val: avgCycle !== null ? fmtDuration(avgCycle) : '--', color: '#c084fc' },
+          { label: 'Active Workers', val: active.length, color: '#fbbf24' },
+        ].map(({ label, val, color }) => (
+          <div key={label} style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', padding: '18px' }}>
+            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '.06em', color: '#5e5e5e', marginBottom: '8px' }}>{label}</div>
+            <div style={{ fontSize: '28px', fontWeight: '700', color }}>{val}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Pipeline */}
+      <div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+          <span style={{ fontWeight: '600', color: '#e5e5e5' }}>Production Pipeline</span>
+          <span style={{ fontSize: '11px', color: '#5e5e5e', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#5a5a5a', display: 'inline-block' }} className="animate-pulse" />
+            Live
+          </span>
+        </div>
+        <div style={{ display: 'flex', overflowX: 'auto', gap: '6px', paddingBottom: '8px' }}>
+          {STATIONS.map((st, i) => {
+            const stUnits = inProg.filter(u => u.currentStation === st.id);
+            const stWorkers = active.filter(e => e.currentStation === st.id);
+            return (
+              <React.Fragment key={st.id}>
+                <div
+                  onClick={() => setPage('floor')}
+                  style={{ background: '#1a1a1a', border: `1px solid ${st.color}40`, borderRadius: '12px', padding: '14px', minWidth: '140px', cursor: 'pointer', flexShrink: 0 }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
+                    <div style={{ width: '22px', height: '22px', borderRadius: '6px', background: `${st.color}22`, color: st.color, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', fontWeight: '700' }}>{st.label}</div>
+                    <span style={{ fontSize: '11px', color: '#a3a3a3', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '90px' }}>{st.name}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '2px' }}>
+                    <span style={{ color: '#5e5e5e' }}>Units</span>
+                    <span style={{ fontWeight: '700', color: stUnits.length > 0 ? st.color : '#5e5e5e' }}>{stUnits.length}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
+                    <span style={{ color: '#5e5e5e' }}>Workers</span>
+                    <span style={{ color: stWorkers.length > 0 ? '#f5f5f5' : '#5e5e5e' }}>{stWorkers.length}</span>
+                  </div>
+                  {stUnits.slice(0, 2).map(u => {
+                    const r = u.stationHistory[u.stationHistory.length - 1];
+                    return (
+                      <div key={u.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', marginTop: '4px' }}>
+                        <span style={{ color: '#5e5e5e', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '70px' }}>{u.unitNumber}</span>
+                        <span style={{ color: st.color, fontFamily: 'monospace', flexShrink: 0, marginLeft: '4px' }}>{fmtDuration(liveDurMins(r?.arrivedAt, now))}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {i < STATIONS.length - 1 && <div style={{ display: 'flex', alignItems: 'center', color: '#3a3a3a', fontSize: '16px', flexShrink: 0, paddingTop: '4px' }}>→</div>}
+              </React.Fragment>
+            );
+          })}
+          <div style={{ display: 'flex', alignItems: 'center', color: '#3a3a3a', fontSize: '16px', flexShrink: 0 }}>→</div>
+          <div style={{ background: '#1a1a1a', border: '1px solid #10b98140', borderRadius: '12px', padding: '14px', minWidth: '90px', flexShrink: 0 }}>
+            <div style={{ color: '#34d399', fontSize: '11px', marginBottom: '6px' }}>✓ Done</div>
+            <div style={{ fontSize: '28px', fontWeight: '700', color: '#34d399' }}>{done.length}</div>
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(300px,1fr))', gap: '20px' }}>
+        {/* Recent activity */}
+        <div>
+          <div style={{ fontWeight: '600', color: '#e5e5e5', marginBottom: '12px' }}>Recent Activity</div>
+          <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', overflow: 'hidden' }}>
+            {recent.length === 0 ? (
+              <div style={{ padding: '32px', textAlign: 'center', color: '#5e5e5e', fontSize: '13px' }}>No activity yet. Add units on the Production Floor.</div>
+            ) : (
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                <thead>
+                  <tr style={{ borderBottom: '1px solid #272727' }}>
+                    {['Unit', 'Station', 'Time', 'When'].map(h => (
+                      <th key={h} style={{ textAlign: 'left', padding: '10px 14px', color: '#5e5e5e', fontWeight: '500', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.05em' }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {recent.slice(0, 8).map(({ u, r }, i) => {
+                    const st = STATIONS.find(s => s.id === r.stationId);
+                    return (
+                      <tr key={i} style={{ borderBottom: '1px solid #141414' }}>
+                        <td style={{ padding: '9px 14px', color: '#e5e5e5', fontWeight: '500' }}>{u.unitNumber}</td>
+                        <td style={{ padding: '9px 14px' }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#a3a3a3' }}>
+                            <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: st?.color, flexShrink: 0 }} />
+                            {st?.name}
+                          </span>
+                        </td>
+                        <td style={{ padding: '9px 14px', color: '#737373', fontFamily: 'monospace' }}>{fmtDuration(r.duration)}</td>
+                        <td style={{ padding: '9px 14px', color: '#5e5e5e' }}>{fmtDT(r.departedAt)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+
+        {/* Active employees */}
+        <div>
+          <div style={{ fontWeight: '600', color: '#e5e5e5', marginBottom: '12px' }}>Active Employees</div>
+          <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', overflow: 'hidden' }}>
+            {employees.length === 0 ? (
+              <div style={{ padding: '32px', textAlign: 'center', color: '#5e5e5e', fontSize: '13px' }}>No employees added yet.</div>
+            ) : (
+              employees.map((emp, i) => {
+                const st = STATIONS.find(s => s.id === emp.currentStation);
+                const rec = emp.status === 'clocked_in' ? emp.timeRecords[emp.timeRecords.length - 1] : null;
+                return (
+                  <div key={emp.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 16px', borderBottom: i < employees.length - 1 ? '1px solid #1a1a1a' : 'none' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <div style={{ width: '32px', height: '32px', borderRadius: '8px', background: emp.status === 'clocked_in' ? '#10b98120' : '#272727', color: emp.status === 'clocked_in' ? '#10b981' : '#5e5e5e', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '700', fontSize: '13px' }}>
+                        {emp.name.charAt(0).toUpperCase()}
+                      </div>
+                      <div>
+                        <div style={{ fontSize: '13px', fontWeight: '500', color: '#f5f5f5' }}>{emp.name}</div>
+                        <div style={{ fontSize: '11px', color: '#5e5e5e' }}>{emp.role}</div>
+                      </div>
+                    </div>
+                    <div style={{ textAlign: 'right' }}>
+                      {emp.status === 'clocked_in' ? (
+                        <>
+                          <div style={{ fontSize: '11px', color: st?.color ?? '#a3a3a3' }}>{st?.name ?? 'On floor'}</div>
+                          <div style={{ fontSize: '11px', fontFamily: 'monospace', color: '#737373', marginTop: '2px' }}>{fmtDuration(liveDurMins(rec?.clockIn, now))}</div>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: '11px', color: '#3a3a3a' }}>Off</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Production Floor ─────────────────────────────────────────────────────────
+function ProductionFloor() {
+  const { units, now, addUnit, moveUnit, deleteUnit, addQualityIssue, qualityIssues } = useERP();
+  const [showAdd, setShowAdd] = useState(false);
+  const [histUnit, setHistUnit] = useState(null);
+  const [dragOver, setDragOver] = useState(null); // stationId | 'completed' | null
+  const [dragging, setDragging] = useState(null); // unitId being dragged
+  const inProg = units.filter(u => u.status === 'in_progress');
+  const done = units.filter(u => u.status === 'completed');
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div>
+          <h1 style={{ fontWeight: '700', fontSize: '20px', color: '#f5f5f5', margin: '0 0 4px' }}>Production Floor</h1>
+          <p style={{ fontSize: '13px', color: '#737373', margin: 0 }}>{inProg.length} unit{inProg.length !== 1 ? 's' : ''} in production</p>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          {dragging && <span style={{ fontSize: '11px', color: '#5e5e5e' }}>Drop onto a station or the complete zone</span>}
+          <Btn onClick={() => setShowAdd(true)}>+ New Unit</Btn>
+        </div>
+      </div>
+
+      {/* Station grid */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(220px,1fr))', gap: '14px' }}>
+        {STATIONS.map((st, idx) => {
+          const stUnits = inProg.filter(u => u.currentStation === st.id);
+          const prev = STATIONS[idx - 1], next = STATIONS[idx + 1], isLast = idx === STATIONS.length - 1;
+          const isDropTarget = dragOver === st.id;
+          return (
+            <div
+              key={st.id}
+              onDragOver={e => { e.preventDefault(); setDragOver(st.id); }}
+              onDragLeave={e => { if (e.relatedTarget === null || !e.currentTarget.contains(e.relatedTarget)) setDragOver(null); }}
+              onDrop={e => {
+                e.preventDefault();
+                const uid = e.dataTransfer.getData('unitId');
+                const u = inProg.find(x => x.id === uid);
+                if (uid && u && u.currentStation !== st.id) {
+                  moveUnit(uid, st.id);
+                  if (st.name === 'Quality Issues') {
+                    const prevRec = u.stationHistory[u.stationHistory.length - 1];
+                    const prevSt = STATIONS.find(s => s.id === prevRec?.stationId);
+                    addQualityIssue({
+                      serialNumber: u.unitNumber,
+                      rev: 'A',
+                      date: new Date().toISOString().split('T')[0],
+                      unitNumber: u.unitNumber,
+                      issueType: 'Non-conformance',
+                      description: `${u.unitNumber} (${u.productType}) flagged from ${prevSt?.name ?? 'production'}`,
+                      status: 'open',
+                      notes: '',
+                    });
+                  }
+                }
+                setDragOver(null);
+              }}
+              style={{ background: isDropTarget ? `${st.color}0d` : '#1a1a1a', border: `1px solid ${isDropTarget ? st.color : `${st.color}35`}`, borderRadius: '12px', display: 'flex', flexDirection: 'column', transition: 'border-color .12s, background .12s', boxShadow: isDropTarget ? `0 0 0 2px ${st.color}40` : 'none' }}
+            >
+              {/* Header */}
+              <div style={{ padding: '14px 14px 10px', borderBottom: `1px solid ${st.color}20` }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                  <div style={{ width: '26px', height: '26px', borderRadius: '7px', background: `${st.color}22`, color: st.color, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', fontWeight: '700' }}>{st.label}</div>
+                  <span style={{ fontWeight: '600', fontSize: '13px', color: '#f5f5f5' }}>{st.name}</span>
+                </div>
+                <p style={{ fontSize: '11px', color: '#5e5e5e', margin: '0 0 6px' }}>{st.description}</p>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: '600', color: stUnits.length > 0 ? st.color : '#3a3a3a' }}>{stUnits.length} unit{stUnits.length !== 1 ? 's' : ''}</span>
+                  {stUnits.length > 0 && <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: st.color, display: 'inline-block' }} className="animate-pulse" />}
+                  {st.name === 'Quality Issues' && (() => {
+                    const openCount = qualityIssues.filter(q => q.status === 'open' || q.status === 'in_progress').length;
+                    return openCount > 0 ? (
+                      <span style={{ marginLeft: '6px', fontSize: '10px', padding: '1px 7px', borderRadius: '20px', background: '#ef444425', color: '#f87171', fontWeight: '600' }}>
+                        {openCount} open issue{openCount !== 1 ? 's' : ''}
+                      </span>
+                    ) : null;
+                  })()}
+                </div>
+              </div>
+
+              {/* Units */}
+              <div style={{ flex: 1, padding: '10px', display: 'flex', flexDirection: 'column', gap: '8px', minHeight: '100px' }}>
+                {stUnits.length === 0 ? (
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '11px', border: `1px dashed ${isDropTarget ? st.color : '#272727'}`, borderRadius: '8px', height: '60px', color: isDropTarget ? st.color : '#272727', transition: 'all .12s' }}>
+                    {isDropTarget ? '⬇ Drop here' : 'Empty'}
+                  </div>
+                ) : stUnits.map(unit => {
+                  const rec = unit.stationHistory[unit.stationHistory.length - 1];
+                  const dur = liveDurMins(rec?.arrivedAt, now);
+                  const long = dur > 60;
+                  return (
+                    <div
+                      key={unit.id}
+                      draggable={true}
+                      onDragStart={e => { e.dataTransfer.setData('unitId', unit.id); e.dataTransfer.effectAllowed = 'move'; setDragging(unit.id); }}
+                      onDragEnd={() => { setDragging(null); setDragOver(null); }}
+                      style={{ background: '#1a2332', border: `1px solid ${long ? '#f59e0b40' : '#272727'}`, borderRadius: '9px', padding: '10px', opacity: dragging === unit.id ? 0.35 : 1, cursor: 'grab', transition: 'opacity .12s', userSelect: 'none' }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '4px', marginBottom: '5px' }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: '600', fontSize: '13px', color: '#f5f5f5', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{unit.unitNumber}</div>
+                          <div style={{ fontSize: '11px', color: '#737373', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{unit.productType}</div>
+                        </div>
+                        {unit.priority !== 'normal' && (
+                          <span style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '4px', background: unit.priority === 'urgent' ? '#ef444420' : '#f59e0b20', color: unit.priority === 'urgent' ? '#f87171' : '#fbbf24', flexShrink: 0, height: 'fit-content' }}>{unit.priority}</span>
+                        )}
+                      </div>
+                      {/* Live timer */}
+                      <div style={{ fontSize: '11px', fontFamily: 'monospace', color: long ? '#fbbf24' : st.color, marginBottom: '8px' }}>⏱ {fmtDuration(dur)}</div>
+                      {/* Actions */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                        {prev && <Btn small outline color="#5e5e5e" onClick={() => moveUnit(unit.id, prev.id)}>← Back</Btn>}
+                        {!isLast
+                          ? <Btn small outline color={st.color} onClick={() => moveUnit(unit.id, next.id)}>Next →</Btn>
+                          : <Btn small outline color="#10b981" onClick={() => moveUnit(unit.id, 'completed')}>Done ✓</Btn>
+                        }
+                        <Btn small outline color="#5e5e5e" onClick={() => setHistUnit(unit)}>History</Btn>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Drop-to-complete zone — only visible while dragging */}
+      {dragging && (
+        <div
+          onDragOver={e => { e.preventDefault(); setDragOver('completed'); }}
+          onDragLeave={e => { if (e.relatedTarget === null || !e.currentTarget.contains(e.relatedTarget)) setDragOver(null); }}
+          onDrop={e => { e.preventDefault(); const uid = e.dataTransfer.getData('unitId'); if (uid) moveUnit(uid, 'completed'); setDragging(null); setDragOver(null); }}
+          style={{ border: `2px dashed ${dragOver === 'completed' ? '#10b981' : '#272727'}`, borderRadius: '12px', padding: '18px', textAlign: 'center', color: dragOver === 'completed' ? '#34d399' : '#3a3a3a', background: dragOver === 'completed' ? '#10b98112' : 'transparent', fontSize: '13px', fontWeight: '500', transition: 'all .12s', cursor: 'copy' }}
+        >
+          {dragOver === 'completed' ? '✓ Release to mark complete' : '⬇ Drop here to mark unit complete'}
+        </div>
+      )}
+
+      {/* Completed */}
+      {done.length > 0 && (
+        <div>
+          <div style={{ fontWeight: '600', color: '#34d399', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#10b981', display: 'inline-block' }} />
+            Completed Units ({done.length})
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(220px,1fr))', gap: '10px' }}>
+            {done.map(u => {
+              const total = u.stationHistory.reduce((s, r) => s + (r.duration ?? 0), 0);
+              return (
+                <div key={u.id} style={{ background: '#1a1a1a', border: '1px solid #10b98130', borderRadius: '10px', padding: '14px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
+                    <div>
+                      <div style={{ fontWeight: '600', fontSize: '13px', color: '#f5f5f5' }}>{u.unitNumber}</div>
+                      <div style={{ fontSize: '11px', color: '#737373' }}>{u.productType}</div>
+                    </div>
+                    <span style={{ fontSize: '10px', padding: '2px 8px', borderRadius: '20px', background: '#10b98115', color: '#34d399', height: 'fit-content' }}>Done</span>
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#737373', marginBottom: '3px' }}>Total: <span style={{ color: '#a3a3a3', fontFamily: 'monospace' }}>{fmtDuration(total)}</span></div>
+                  <div style={{ fontSize: '11px', color: '#737373', marginBottom: '10px' }}>Completed: <span style={{ color: '#a3a3a3' }}>{fmtDT(u.completedAt)}</span></div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <Btn small outline color="#5e5e5e" onClick={() => setHistUnit(u)}>History</Btn>
+                    <Btn small outline color="#ef4444" onClick={() => deleteUnit(u.id)}>Delete</Btn>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {showAdd && <AddUnitModal onClose={() => setShowAdd(false)} onAdd={addUnit} />}
+      {histUnit && <HistoryModal unit={histUnit} now={now} onClose={() => setHistUnit(null)} />}
+    </div>
+  );
+}
+
+function AddUnitModal({ onClose, onAdd }) {
+  const [form, setForm] = useState({ unitNumber: '', productType: '', priority: 'normal', notes: '' });
+  const [err, setErr] = useState('');
+  function sub(e) {
+    e.preventDefault();
+    if (!form.unitNumber.trim() || !form.productType.trim()) { setErr('Unit number and product type are required.'); return; }
+    onAdd(form); onClose();
+  }
+  return (
+    <Modal title="New Production Unit" onClose={onClose}>
+      <form onSubmit={sub}>
+        <Field label="Unit / Part Number"><Input value={form.unitNumber} onChange={e => setForm(p => ({ ...p, unitNumber: e.target.value }))} placeholder="e.g. PN-001" /></Field>
+        <Field label="Product Type"><Input value={form.productType} onChange={e => setForm(p => ({ ...p, productType: e.target.value }))} placeholder="e.g. Widget A" /></Field>
+        <Field label="Priority">
+          <Sel value={form.priority} onChange={e => setForm(p => ({ ...p, priority: e.target.value }))}>
+            <option value="normal">Normal</option>
+            <option value="high">High</option>
+            <option value="urgent">Urgent</option>
+          </Sel>
+        </Field>
+        <Field label="Notes (optional)">
+          <textarea value={form.notes} onChange={e => setForm(p => ({ ...p, notes: e.target.value }))} placeholder="Optional notes..." rows={2} style={{ width: '100%', background: '#272727', border: '1px solid #3a3a3a', borderRadius: '8px', padding: '8px 12px', fontSize: '13px', color: '#f5f5f5', outline: 'none', resize: 'none' }} />
+        </Field>
+        {err && <p style={{ color: '#f87171', fontSize: '12px', marginBottom: '10px' }}>{err}</p>}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '4px' }}>
+          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', color: '#737373', cursor: 'pointer', fontSize: '13px', padding: '8px' }}>Cancel</button>
+          <Btn>Add Unit → Station 1</Btn>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function HistoryModal({ unit, now, onClose }) {
+  const total = unit.stationHistory.reduce((s, r) => {
+    if (r.duration !== null) return s + r.duration;
+    if (r.arrivedAt && !r.departedAt) return s + liveDurMins(r.arrivedAt, now);
+    return s;
+  }, 0);
+  return (
+    <Modal title={`History — ${unit.unitNumber}`} onClose={onClose} wide>
+      <div style={{ fontSize: '12px', color: '#737373', marginBottom: '12px', display: 'flex', gap: '16px' }}>
+        <span>Product: <span style={{ color: '#a3a3a3' }}>{unit.productType}</span></span>
+        <span>Priority: <span style={{ color: '#a3a3a3', textTransform: 'capitalize' }}>{unit.priority}</span></span>
+      </div>
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+          <thead>
+            <tr style={{ borderBottom: '1px solid #272727' }}>
+              {['Station', 'Arrived', 'Departed', 'Duration'].map(h => (
+                <th key={h} style={{ textAlign: 'left', padding: '8px 12px', color: '#5e5e5e', fontWeight: '500', fontSize: '10px', textTransform: 'uppercase' }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {unit.stationHistory.map((r, i) => {
+              const st = STATIONS.find(s => s.id === r.stationId);
+              const dur = r.duration !== null ? r.duration : (!r.departedAt && r.arrivedAt ? liveDurMins(r.arrivedAt, now) : null);
+              return (
+                <tr key={i} style={{ borderBottom: '1px solid #1a1a1a' }}>
+                  <td style={{ padding: '9px 12px' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                      <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: st?.color ?? '#666', flexShrink: 0 }} />
+                      <span style={{ color: '#e5e5e5' }}>{st?.name ?? r.stationId}</span>
+                      {!r.departedAt && <span style={{ fontSize: '10px', padding: '1px 6px', borderRadius: '4px', background: '#f59e0b15', color: '#fbbf24' }}>active</span>}
+                    </span>
+                  </td>
+                  <td style={{ padding: '9px 12px', color: '#737373', fontFamily: 'monospace' }}>{new Date(r.arrivedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</td>
+                  <td style={{ padding: '9px 12px', color: '#737373', fontFamily: 'monospace' }}>{r.departedAt ? new Date(r.departedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '--'}</td>
+                  <td style={{ padding: '9px 12px', fontFamily: 'monospace', color: st?.color ?? '#a3a3a3' }}>{dur !== null ? fmtDuration(dur) : '--'}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '14px', paddingTop: '12px', borderTop: '1px solid #272727' }}>
+        <span style={{ fontSize: '13px', color: '#737373' }}>Total: <span style={{ color: '#f5f5f5', fontFamily: 'monospace', fontWeight: '600' }}>{fmtDuration(total)}</span></span>
+        <Btn onClick={onClose} color="#272727" textColor="#a3a3a3">Close</Btn>
+      </div>
+    </Modal>
+  );
+}
+
+// ─── Clock System ─────────────────────────────────────────────────────────────
+function ClockSystem() {
+  const { employees, now, addEmployee, clockIn, clockOut, deleteEmployee } = useERP();
+  const [showAdd, setShowAdd] = useState(false);
+  const [detailEmp, setDetailEmp] = useState(null);
+  const [pendingId, setPendingId] = useState(null);
+  const [selSt, setSelSt] = useState('');
+
+  function doClockIn() {
+    if (pendingId && selSt) { clockIn(pendingId, selSt); setPendingId(null); setSelSt(''); }
+  }
+
+  const active = employees.filter(e => e.status === 'clocked_in');
+  const inactive = employees.filter(e => e.status === 'clocked_out');
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div>
+          <h1 style={{ fontWeight: '700', fontSize: '20px', color: '#f5f5f5', margin: '0 0 4px' }}>Clock System</h1>
+          <p style={{ fontSize: '13px', color: '#737373', margin: 0 }}>{active.length} employee{active.length !== 1 ? 's' : ''} currently clocked in</p>
+        </div>
+        <Btn onClick={() => setShowAdd(true)}>+ Add Employee</Btn>
+      </div>
+
+      {employees.length === 0 ? (
+        <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', padding: '64px', textAlign: 'center' }}>
+          <div style={{ fontSize: '40px', marginBottom: '12px' }}>◷</div>
+          <div style={{ fontSize: '13px', color: '#5e5e5e', marginBottom: '8px' }}>No employees added yet.</div>
+          <button onClick={() => setShowAdd(true)} style={{ background: 'none', border: 'none', color: '#5a5a5a', cursor: 'pointer', fontSize: '13px' }}>Add your first employee →</button>
+        </div>
+      ) : (
+        <>
+          {active.length > 0 && (
+            <div>
+              <div style={{ fontSize: '11px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '.07em', color: '#10b981', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#10b981', display: 'inline-block' }} className="animate-pulse" />
+                Clocked In ({active.length})
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(280px,1fr))', gap: '12px' }}>
+                {active.map(emp => <EmpCard key={emp.id} emp={emp} now={now} pendingId={pendingId} selSt={selSt} setSelSt={setSelSt} setPendingId={setPendingId} doClockIn={doClockIn} clockOut={clockOut} onDetail={() => setDetailEmp(emp)} />)}
+              </div>
+            </div>
+          )}
+          {inactive.length > 0 && (
+            <div>
+              <div style={{ fontSize: '11px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '.07em', color: '#5e5e5e', marginBottom: '12px' }}>Clocked Out ({inactive.length})</div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(280px,1fr))', gap: '12px' }}>
+                {inactive.map(emp => <EmpCard key={emp.id} emp={emp} now={now} pendingId={pendingId} selSt={selSt} setSelSt={setSelSt} setPendingId={setPendingId} doClockIn={doClockIn} clockOut={clockOut} onDetail={() => setDetailEmp(emp)} />)}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {detailEmp && <EmpDetailModal emp={detailEmp} now={now} onClose={() => setDetailEmp(null)} onDelete={() => { deleteEmployee(detailEmp.id); setDetailEmp(null); }} />}
+      {showAdd && <AddEmpModal onClose={() => setShowAdd(false)} onAdd={addEmployee} />}
+    </div>
+  );
+}
+
+function EmpCard({ emp, now, pendingId, selSt, setSelSt, setPendingId, doClockIn, clockOut, onDetail }) {
+  const isActive = emp.status === 'clocked_in';
+  const isPending = pendingId === emp.id;
+  const st = STATIONS.find(s => s.id === emp.currentStation);
+  const todayMins = emp.timeRecords.filter(r => isToday(r.clockIn)).reduce((s, r) => s + (r.duration ?? (!r.clockOut ? liveDurMins(r.clockIn, now) : 0)), 0);
+  const rec = isActive ? emp.timeRecords[emp.timeRecords.length - 1] : null;
+  const sessDur = rec ? liveDurMins(rec.clockIn, now) : null;
+
+  return (
+    <div style={{ background: '#1a1a1a', border: `1px solid ${isActive ? '#10b98130' : '#272727'}`, borderRadius: '12px', padding: '16px' }}>
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '12px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <div style={{ width: '38px', height: '38px', borderRadius: '10px', background: isActive ? '#10b98120' : '#272727', color: isActive ? '#10b981' : '#5e5e5e', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '700', fontSize: '15px' }}>
+            {emp.name.charAt(0).toUpperCase()}
+          </div>
+          <div>
+            <div style={{ fontWeight: '600', fontSize: '14px', color: '#f5f5f5' }}>{emp.name}</div>
+            <div style={{ fontSize: '11px', color: '#737373' }}>{emp.employeeId} · {emp.role}</div>
+          </div>
+        </div>
+        <span style={{ fontSize: '10px', padding: '2px 8px', borderRadius: '20px', background: isActive ? '#10b98115' : '#272727', color: isActive ? '#34d399' : '#5e5e5e' }}>{isActive ? 'Active' : 'Off'}</span>
+      </div>
+
+      {isActive && st && (
+        <div style={{ borderRadius: '8px', padding: '8px 12px', marginBottom: '10px', background: `${st.color}10`, border: `1px solid ${st.color}25`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
+          <span style={{ color: st.color }}>{st.name}</span>
+          <span style={{ fontFamily: 'monospace', color: '#a3a3a3' }}>{sessDur !== null ? fmtDuration(sessDur) : '--'}</span>
+        </div>
+      )}
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#5e5e5e', marginBottom: '12px' }}>
+        <span>Today</span>
+        <span style={{ fontFamily: 'monospace', color: '#a3a3a3' }}>{fmtDuration(todayMins)}</span>
+      </div>
+
+      <div style={{ display: 'flex', gap: '6px' }}>
+        {isActive ? (
+          <Btn outline color="#ef4444" onClick={() => clockOut(emp.id)} small>Clock Out</Btn>
+        ) : isPending ? (
+          <div style={{ display: 'flex', gap: '5px', flex: 1 }}>
+            <select autoFocus value={selSt} onChange={e => setSelSt(e.target.value)} style={{ flex: 1, background: '#272727', border: '1px solid #3a3a3a', borderRadius: '7px', padding: '5px 8px', fontSize: '11px', color: '#f5f5f5', outline: 'none' }}>
+              <option value="">Select station...</option>
+              {STATIONS.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+            <Btn small outline color="#10b981" onClick={doClockIn} disabled={!selSt}>✓</Btn>
+            <Btn small outline color="#5e5e5e" onClick={() => { setPendingId(null); setSelSt(''); }}>✕</Btn>
+          </div>
+        ) : (
+          <Btn outline color="#10b981" onClick={() => { setPendingId(emp.id); setSelSt(''); }} small>Clock In</Btn>
+        )}
+        <Btn outline color="#5e5e5e" onClick={onDetail} small>Records</Btn>
+      </div>
+    </div>
+  );
+}
+
+function EmpDetailModal({ emp, now, onClose, onDelete }) {
+  const totalMins = emp.timeRecords.reduce((s, r) => s + (r.duration ?? (!r.clockOut ? liveDurMins(r.clockIn, now) : 0)), 0);
+  const todayMins = emp.timeRecords.filter(r => isToday(r.clockIn)).reduce((s, r) => s + (r.duration ?? (!r.clockOut ? liveDurMins(r.clockIn, now) : 0)), 0);
+  return (
+    <Modal title={emp.name} onClose={onClose} wide>
+      <div style={{ fontSize: '12px', color: '#737373', marginBottom: '14px' }}>{emp.employeeId} · {emp.role}</div>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '16px' }}>
+        {[['Today', fmtDuration(todayMins)], ['All Time', fmtDuration(totalMins)]].map(([k, v]) => (
+          <div key={k} style={{ background: '#272727', borderRadius: '8px', padding: '12px' }}>
+            <div style={{ fontSize: '11px', color: '#737373', marginBottom: '4px' }}>{k}</div>
+            <div style={{ fontFamily: 'monospace', fontWeight: '600', color: '#f5f5f5' }}>{v}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.06em', color: '#5e5e5e', marginBottom: '8px' }}>Time Records ({emp.timeRecords.length})</div>
+      <div style={{ border: '1px solid #272727', borderRadius: '8px', overflow: 'hidden', maxHeight: '260px', overflowY: 'auto' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
+          <thead style={{ position: 'sticky', top: 0, background: '#1a1a1a' }}>
+            <tr style={{ borderBottom: '1px solid #272727' }}>
+              {['Station', 'Clock In', 'Clock Out', 'Duration'].map(h => <th key={h} style={{ textAlign: 'left', padding: '8px 12px', color: '#5e5e5e', fontWeight: '500' }}>{h}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {[...emp.timeRecords].reverse().map((r, i) => {
+              const st = STATIONS.find(s => s.id === r.stationId);
+              const dur = r.duration ?? (!r.clockOut ? liveDurMins(r.clockIn, now) : null);
+              return (
+                <tr key={r.id ?? i} style={{ borderBottom: '1px solid #141414' }}>
+                  <td style={{ padding: '8px 12px' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: st?.color ?? '#666', flexShrink: 0 }} />
+                      <span style={{ color: '#a3a3a3', maxWidth: '110px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{st?.name}</span>
+                      {!r.clockOut && <span style={{ fontSize: '9px', padding: '1px 5px', borderRadius: '4px', background: '#10b98115', color: '#34d399' }}>live</span>}
+                    </span>
+                  </td>
+                  <td style={{ padding: '8px 12px', color: '#737373', fontFamily: 'monospace' }}>{fmtTime(r.clockIn)}</td>
+                  <td style={{ padding: '8px 12px', color: '#737373', fontFamily: 'monospace' }}>{r.clockOut ? fmtTime(r.clockOut) : '--'}</td>
+                  <td style={{ padding: '8px 12px', fontFamily: 'monospace', color: st?.color ?? '#a3a3a3' }}>{dur !== null ? fmtDuration(dur) : '--'}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '14px' }}>
+        <Btn outline color="#ef4444" onClick={onDelete} small>Delete Employee</Btn>
+        <Btn onClick={onClose} color="#272727" textColor="#a3a3a3">Close</Btn>
+      </div>
+    </Modal>
+  );
+}
+
+function AddEmpModal({ onClose, onAdd }) {
+  const [form, setForm] = useState({ name: '', employeeId: '', role: 'Operator' });
+  const [err, setErr] = useState('');
+  function sub(e) {
+    e.preventDefault();
+    if (!form.name.trim() || !form.employeeId.trim()) { setErr('Name and Employee ID required.'); return; }
+    onAdd(form); onClose();
+  }
+  return (
+    <Modal title="Add Employee" onClose={onClose}>
+      <form onSubmit={sub}>
+        <Field label="Full Name"><Input value={form.name} onChange={e => setForm(p => ({ ...p, name: e.target.value }))} placeholder="Jane Smith" /></Field>
+        <Field label="Employee ID"><Input value={form.employeeId} onChange={e => setForm(p => ({ ...p, employeeId: e.target.value }))} placeholder="EMP-001" /></Field>
+        <Field label="Role">
+          <Sel value={form.role} onChange={e => setForm(p => ({ ...p, role: e.target.value }))}>
+            {['Operator', 'Technician', 'Supervisor', 'Inspector', 'Line Lead', 'QA Engineer'].map(r => <option key={r}>{r}</option>)}
+          </Sel>
+        </Field>
+        {err && <p style={{ color: '#f87171', fontSize: '12px', marginBottom: '10px' }}>{err}</p>}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '4px' }}>
+          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', color: '#737373', cursor: 'pointer', fontSize: '13px', padding: '8px' }}>Cancel</button>
+          <Btn>Add Employee</Btn>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+// ─── Analytics ────────────────────────────────────────────────────────────────
+function Analytics() {
+  const { units, employees, now } = useERP();
+
+  const stStats = useMemo(() => STATIONS.map(st => {
+    const durs = [];
+    for (const u of units) for (const r of u.stationHistory) if (r.stationId === st.id && r.duration !== null) durs.push(r.duration);
+    const n = durs.length;
+    return { st, n, avg: n ? durs.reduce((s, d) => s + d, 0) / n : null, min: n ? Math.min(...durs) : null, max: n ? Math.max(...durs) : null };
+  }), [units]);
+
+  const unitRows = useMemo(() => units.map(u => {
+    const compTime = u.stationHistory.reduce((s, r) => s + (r.duration ?? 0), 0);
+    const rec = u.stationHistory[u.stationHistory.length - 1];
+    const liveTime = rec && !rec.departedAt ? liveDurMins(rec.arrivedAt, now) : 0;
+    return { ...u, totalTime: compTime + liveTime, stObj: STATIONS.find(s => s.id === u.currentStation) };
+  }).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)), [units, now]);
+
+  const empRows = useMemo(() => employees.map(emp => {
+    const all = emp.timeRecords;
+    const total = all.reduce((s, r) => s + (r.duration ?? (!r.clockOut ? liveDurMins(r.clockIn, now) : 0)), 0);
+    const today = all.filter(r => isToday(r.clockIn)).reduce((s, r) => s + (r.duration ?? (!r.clockOut ? liveDurMins(r.clockIn, now) : 0)), 0);
+    const perSt = {};
+    for (const r of all) { const d = r.duration ?? (!r.clockOut ? liveDurMins(r.clockIn, now) : 0); perSt[r.stationId] = (perSt[r.stationId] ?? 0) + d; }
+    const topStId = Object.entries(perSt).sort((a, b) => b[1] - a[1])[0]?.[0];
+    return { ...emp, total, today, topSt: STATIONS.find(s => s.id === topStId) };
+  }), [employees, now]);
+
+  const done = units.filter(u => u.status === 'completed');
+  const inProg = units.filter(u => u.status === 'in_progress');
+  const avgCycle = done.length ? done.reduce((s, u) => s + (new Date(u.completedAt) - new Date(u.createdAt)) / 60000, 0) / done.length : null;
+  const maxAvg = Math.max(...stStats.filter(s => s.avg !== null).map(s => s.avg), 0.001);
+
+  const tableStyle = { width: '100%', borderCollapse: 'collapse', fontSize: '12px' };
+  const thStyle = { textAlign: 'left', padding: '10px 14px', color: '#5e5e5e', fontWeight: '500', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.05em', borderBottom: '1px solid #272727' };
+  const tdStyle = { padding: '10px 14px', borderBottom: '1px solid #141414' };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+      <h1 style={{ fontWeight: '700', fontSize: '20px', color: '#f5f5f5', margin: 0 }}>Analytics & Reports</h1>
+
+      {/* Summary */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: '12px' }}>
+        {[['Total Units', units.length, '#f5f5f5'], ['In Progress', inProg.length, '#60a5fa'], ['Completed', done.length, '#34d399'], ['Avg Cycle', avgCycle !== null ? fmtDuration(avgCycle) : '--', '#c084fc']].map(([l, v, c]) => (
+          <div key={l} style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', padding: '18px' }}>
+            <div style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.06em', color: '#5e5e5e', marginBottom: '8px' }}>{l}</div>
+            <div style={{ fontSize: '28px', fontWeight: '700', color: c }}>{v}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Station Performance */}
+      <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', overflow: 'hidden' }}>
+        <div style={{ padding: '14px 16px', borderBottom: '1px solid #272727' }}>
+          <div style={{ fontWeight: '600', color: '#f5f5f5' }}>Station Performance</div>
+          <div style={{ fontSize: '11px', color: '#5e5e5e', marginTop: '2px' }}>Average, min, and max time per station</div>
+        </div>
+        <table style={tableStyle}>
+          <thead><tr>{['Station', 'Samples', 'Avg Time', 'Fastest', 'Slowest'].map((h, i) => <th key={h} style={{ ...thStyle, textAlign: i > 0 ? 'right' : 'left' }}>{h}</th>)}</tr></thead>
+          <tbody>
+            {stStats.map(({ st, n, avg, min, max }) => (
+              <tr key={st.id}>
+                <td style={tdStyle}><span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><span style={{ width: '10px', height: '10px', borderRadius: '50%', background: st.color, flexShrink: 0 }} /><span style={{ color: '#e5e5e5' }}>{st.name}</span></span></td>
+                <td style={{ ...tdStyle, textAlign: 'right', color: '#737373' }}>{n}</td>
+                <td style={{ ...tdStyle, textAlign: 'right', fontFamily: 'monospace', fontWeight: '600', color: avg !== null ? st.color : '#3a3a3a' }}>{avg !== null ? fmtDuration(avg) : '--'}</td>
+                <td style={{ ...tdStyle, textAlign: 'right', fontFamily: 'monospace', color: '#737373' }}>{min !== null ? fmtDuration(min) : '--'}</td>
+                <td style={{ ...tdStyle, textAlign: 'right', fontFamily: 'monospace', color: '#737373' }}>{max !== null ? fmtDuration(max) : '--'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {/* Bar chart */}
+        {stStats.some(s => s.avg !== null) && (
+          <div style={{ padding: '14px 16px', borderTop: '1px solid #272727' }}>
+            <div style={{ fontSize: '11px', color: '#5e5e5e', marginBottom: '10px', textTransform: 'uppercase', letterSpacing: '.05em' }}>Relative Time</div>
+            {stStats.map(({ st, avg }) => (
+              <div key={st.id} style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '7px' }}>
+                <div style={{ width: '120px', fontSize: '11px', color: '#737373', flexShrink: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{st.name}</div>
+                <div style={{ flex: 1, height: '18px', background: '#272727', borderRadius: '4px', overflow: 'hidden' }}>
+                  <div style={{ width: `${avg ? Math.max((avg / maxAvg) * 100, 2) : 0}%`, height: '100%', background: `${st.color}40`, borderRight: `2px solid ${st.color}` }} />
+                </div>
+                <div style={{ width: '56px', textAlign: 'right', fontFamily: 'monospace', fontSize: '11px', color: st.color, flexShrink: 0 }}>{avg !== null ? fmtDuration(avg) : '--'}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Unit Lifecycle */}
+      <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', overflow: 'hidden' }}>
+        <div style={{ padding: '14px 16px', borderBottom: '1px solid #272727' }}>
+          <div style={{ fontWeight: '600', color: '#f5f5f5' }}>Unit Lifecycle</div>
+          <div style={{ fontSize: '11px', color: '#5e5e5e', marginTop: '2px' }}>All units with timing data</div>
+        </div>
+        {unitRows.length === 0 ? (
+          <div style={{ padding: '32px', textAlign: 'center', color: '#5e5e5e', fontSize: '13px' }}>No units tracked yet.</div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={tableStyle}>
+              <thead><tr>{['Unit #', 'Product', 'Priority', 'Status', 'Current Station', 'Total Time', 'Created'].map(h => <th key={h} style={thStyle}>{h}</th>)}</tr></thead>
+              <tbody>
+                {unitRows.map(u => (
+                  <tr key={u.id}>
+                    <td style={{ ...tdStyle, color: '#e5e5e5', fontWeight: '600' }}>{u.unitNumber}</td>
+                    <td style={{ ...tdStyle, color: '#a3a3a3' }}>{u.productType}</td>
+                    <td style={tdStyle}><span style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '4px', background: u.priority === 'urgent' ? '#ef444420' : u.priority === 'high' ? '#f59e0b20' : '#272727', color: u.priority === 'urgent' ? '#f87171' : u.priority === 'high' ? '#fbbf24' : '#737373', textTransform: 'capitalize' }}>{u.priority}</span></td>
+                    <td style={tdStyle}><span style={{ fontSize: '10px', padding: '2px 8px', borderRadius: '20px', background: u.status === 'completed' ? '#10b98115' : '#5a5a5a20', color: u.status === 'completed' ? '#34d399' : '#a3a3a3' }}>{u.status === 'completed' ? 'Done' : 'Active'}</span></td>
+                    <td style={tdStyle}>{u.stObj ? <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px' }}><span style={{ width: '6px', height: '6px', borderRadius: '50%', background: u.stObj.color }} /><span style={{ color: '#a3a3a3' }}>{u.stObj.name}</span></span> : <span style={{ color: '#3a3a3a' }}>--</span>}</td>
+                    <td style={{ ...tdStyle, fontFamily: 'monospace', color: '#a3a3a3' }}>{fmtDuration(u.totalTime)}</td>
+                    <td style={{ ...tdStyle, color: '#5e5e5e' }}>{fmtDT(u.createdAt)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Employee Hours */}
+      <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', overflow: 'hidden' }}>
+        <div style={{ padding: '14px 16px', borderBottom: '1px solid #272727' }}>
+          <div style={{ fontWeight: '600', color: '#f5f5f5' }}>Employee Hours</div>
+          <div style={{ fontSize: '11px', color: '#5e5e5e', marginTop: '2px' }}>Time logged by each employee</div>
+        </div>
+        {empRows.length === 0 ? (
+          <div style={{ padding: '32px', textAlign: 'center', color: '#5e5e5e', fontSize: '13px' }}>No employees added yet.</div>
+        ) : (
+          <table style={tableStyle}>
+            <thead><tr>{['Employee', 'Role', 'Status', 'Today', 'All Time', 'Top Station'].map(h => <th key={h} style={thStyle}>{h}</th>)}</tr></thead>
+            <tbody>
+              {empRows.map(emp => (
+                <tr key={emp.id}>
+                  <td style={{ ...tdStyle, color: '#e5e5e5', fontWeight: '500' }}>{emp.name}</td>
+                  <td style={{ ...tdStyle, color: '#737373' }}>{emp.role}</td>
+                  <td style={tdStyle}><span style={{ fontSize: '10px', padding: '2px 8px', borderRadius: '20px', background: emp.status === 'clocked_in' ? '#10b98115' : '#272727', color: emp.status === 'clocked_in' ? '#34d399' : '#5e5e5e' }}>{emp.status === 'clocked_in' ? 'Active' : 'Off'}</span></td>
+                  <td style={{ ...tdStyle, fontFamily: 'monospace', color: '#a3a3a3' }}>{fmtDuration(emp.today)}</td>
+                  <td style={{ ...tdStyle, fontFamily: 'monospace', color: '#a3a3a3' }}>{fmtDuration(emp.total)}</td>
+                  <td style={tdStyle}>{emp.topSt ? <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px' }}><span style={{ width: '6px', height: '6px', borderRadius: '50%', background: emp.topSt.color }} /><span style={{ color: '#a3a3a3' }}>{emp.topSt.name}</span></span> : '--'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── QC Board ────────────────────────────────────────────────────────────────
+function QCBoard() {
+  const { STATIONS, units, employees, qcAssignments, now, assignQCInspector, clearQCAssignment } = useERP();
+  const [sortBy, setSortBy]       = useState('arrivedAt');
+  const [sortDir, setSortDir]     = useState('desc');
+  const [showHistory, setShowHistory] = useState(false);
+  const [assigningUnit, setAssigningUnit] = useState(null);
+
+  const QC_ST = STATIONS.find(s => s.name === 'Quality Control');
+  const QI_ST = STATIONS.find(s => s.name === 'Quality Issues');
+
+  // Most-recent QC station record for a unit
+  function getQCRecord(unit) {
+    for (let i = unit.stationHistory.length - 1; i >= 0; i--) {
+      if (unit.stationHistory[i].stationId === QC_ST?.id) return unit.stationHistory[i];
+    }
+    return null;
+  }
+
+  function getQCDurMins(unit) {
+    const rec = getQCRecord(unit);
+    if (!rec) return 0;
+    return rec.duration !== null ? rec.duration : liveDurMins(rec.arrivedAt, now);
+  }
+
+  function getOutcome(unit) {
+    if (unit.currentStation === QC_ST?.id) return 'inspecting';
+    const hist = unit.stationHistory;
+    let qcIdx = -1;
+    for (let i = hist.length - 1; i >= 0; i--) { if (hist[i].stationId === QC_ST?.id) { qcIdx = i; break; } }
+    if (qcIdx === -1) return 'unknown';
+    const nextId = hist[qcIdx + 1]?.stationId;
+    if (!nextId) return unit.status === 'completed' ? 'done' : 'unknown';
+    return nextId === QI_ST?.id ? 'flagged' : 'passed';
+  }
+
+  const activeUnits  = units.filter(u => u.currentStation === QC_ST?.id);
+  const historyUnits = units.filter(u => u.currentStation !== QC_ST?.id &&
+    u.stationHistory.some(r => r.stationId === QC_ST?.id));
+
+  const PRIORITY_ORDER = { urgent: 0, high: 1, normal: 2 };
+
+  function doSort(list) {
+    return [...list].sort((a, b) => {
+      let va, vb;
+      if      (sortBy === 'unitNumber') { va = a.unitNumber; vb = b.unitNumber; }
+      else if (sortBy === 'priority')   { va = PRIORITY_ORDER[a.priority] ?? 2; vb = PRIORITY_ORDER[b.priority] ?? 2; }
+      else if (sortBy === 'duration')   { va = getQCDurMins(a); vb = getQCDurMins(b); }
+      else if (sortBy === 'inspector')  {
+        va = (qcAssignments[a.id]?.inspectorName ?? '').toLowerCase();
+        vb = (qcAssignments[b.id]?.inspectorName ?? '').toLowerCase();
+      } else {
+        const ra = getQCRecord(a), rb = getQCRecord(b);
+        va = ra?.arrivedAt ?? ''; vb = rb?.arrivedAt ?? '';
+      }
+      if (va < vb) return sortDir === 'asc' ? -1 : 1;
+      if (va > vb) return sortDir === 'asc' ? 1 : -1;
+      return 0;
+    });
+  }
+
+  const sortedActive  = useMemo(() => doSort(activeUnits),  [activeUnits,  sortBy, sortDir, now, qcAssignments]);
+  const sortedHistory = useMemo(() => doSort(historyUnits), [historyUnits, sortBy, sortDir, now, qcAssignments]);
+
+  // Today stats
+  const todayStr = new Date().toDateString();
+  const passedToday  = historyUnits.filter(u => { const r = getQCRecord(u); return r?.departedAt && new Date(r.departedAt).toDateString() === todayStr && getOutcome(u) === 'passed'; }).length;
+  const flaggedToday = historyUnits.filter(u => { const r = getQCRecord(u); return r?.departedAt && new Date(r.departedAt).toDateString() === todayStr && getOutcome(u) === 'flagged'; }).length;
+  const allDurs = [...activeUnits, ...historyUnits].map(getQCDurMins).filter(d => d > 0);
+  const avgQCTime = allDurs.length ? allDurs.reduce((s, d) => s + d, 0) / allDurs.length : null;
+
+  const OUTCOME_STYLE = {
+    inspecting: { bg: '#06b6d420', text: '#22d3ee', label: 'Inspecting' },
+    passed:     { bg: '#10b98120', text: '#34d399', label: 'Passed'     },
+    flagged:    { bg: '#ef444420', text: '#f87171', label: 'Flagged'    },
+    done:       { bg: '#8b5cf620', text: '#a78bfa', label: 'Done'       },
+    unknown:    { bg: '#272727',   text: '#737373', label: '—'          },
+  };
+  const PRI_STYLE = {
+    urgent: { bg: '#ef444422', text: '#f87171' },
+    high:   { bg: '#f59e0b22', text: '#fbbf24' },
+    normal: { bg: '#272727',   text: '#737373' },
+  };
+
+  const SORT_OPTS = [
+    { val: 'arrivedAt', label: 'Date'      },
+    { val: 'unitNumber', label: 'Serial #' },
+    { val: 'duration',  label: 'Duration'  },
+    { val: 'priority',  label: 'Priority'  },
+    { val: 'inspector', label: 'Inspector' },
+  ];
+
+  // Shared table headers
+  function TableHead() {
+    const cols = [
+      ['Serial #',     'unitNumber'],
+      ['Product',      ''],
+      ['Priority',     'priority'],
+      ['Inspector',    'inspector'],
+      ['Date Arrived', 'arrivedAt'],
+      ['Duration',     'duration'],
+      ['Outcome',      ''],
+      ['',             ''],
+    ];
+    return (
+      <thead>
+        <tr style={{ background: '#111111', borderBottom: '1px solid #272727' }}>
+          {cols.map(([label, col]) => (
+            <th
+              key={label || 'act'}
+              onClick={col ? () => { if (sortBy === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortBy(col); setSortDir('asc'); } } : undefined}
+              style={{ textAlign: 'left', padding: '10px 14px', color: col && sortBy === col ? '#f5f5f5' : '#5e5e5e', fontWeight: '500', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.05em', cursor: col ? 'pointer' : 'default', userSelect: 'none', background: col && sortBy === col ? '#27272760' : 'transparent', whiteSpace: 'nowrap' }}
+            >
+              {label}{col && sortBy === col ? (sortDir === 'asc' ? ' ↑' : ' ↓') : col ? <span style={{ color: '#3a3a3a' }}> ↕</span> : ''}
+            </th>
+          ))}
+        </tr>
+      </thead>
+    );
+  }
+
+  // Row renderer
+  function UnitRow({ unit }) {
+    const rec      = getQCRecord(unit);
+    const dur      = getQCDurMins(unit);
+    const outcome  = getOutcome(unit);
+    const insp     = qcAssignments[unit.id];
+    const isLive   = rec && !rec.departedAt;
+    const overtime = dur > 60;
+    const warning  = dur > 30 && !overtime;
+    const outS     = OUTCOME_STYLE[outcome] ?? OUTCOME_STYLE.unknown;
+    const priS     = PRI_STYLE[unit.priority]  ?? PRI_STYLE.normal;
+    return (
+      <tr style={{ borderBottom: '1px solid #141414' }}>
+        {/* Serial # */}
+        <td style={{ padding: '11px 14px', fontWeight: '700', color: '#f5f5f5', fontFamily: 'monospace' }}>
+          {unit.unitNumber}
+        </td>
+        {/* Product */}
+        <td style={{ padding: '11px 14px', color: '#737373', fontSize: '12px' }}>
+          {unit.productType}
+        </td>
+        {/* Priority */}
+        <td style={{ padding: '11px 14px' }}>
+          <span style={{ fontSize: '10px', padding: '2px 8px', borderRadius: '20px', background: priS.bg, color: priS.text, fontWeight: '600', textTransform: 'capitalize' }}>
+            {unit.priority}
+          </span>
+        </td>
+        {/* Inspector */}
+        <td style={{ padding: '11px 14px', minWidth: '140px' }}>
+          {insp ? (
+            <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span style={{ width: '24px', height: '24px', borderRadius: '6px', background: '#ef444420', color: '#f87171', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', fontWeight: '700', flexShrink: 0 }}>
+                {insp.inspectorName.charAt(0).toUpperCase()}
+              </span>
+              <span style={{ color: '#e5e5e5', fontSize: '12px' }}>{insp.inspectorName}</span>
+              <button onClick={() => setAssigningUnit(unit)} style={{ background: 'none', border: 'none', color: '#5e5e5e', cursor: 'pointer', fontSize: '11px', padding: '1px 4px', lineHeight: 1 }} title="Reassign">✎</button>
+            </span>
+          ) : (
+            <button
+              onClick={() => setAssigningUnit(unit)}
+              style={{ background: '#272727', border: 'none', color: '#737373', cursor: 'pointer', fontSize: '11px', padding: '4px 10px', borderRadius: '6px', whiteSpace: 'nowrap' }}
+            >
+              + Assign
+            </button>
+          )}
+        </td>
+        {/* Date arrived */}
+        <td style={{ padding: '11px 14px', color: '#737373', fontSize: '12px', whiteSpace: 'nowrap' }}>
+          {rec ? new Date(rec.arrivedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '--'}
+        </td>
+        {/* Duration — live ticking for active units */}
+        <td style={{ padding: '11px 14px', whiteSpace: 'nowrap' }}>
+          <span style={{ fontFamily: 'monospace', fontWeight: '700', fontSize: '13px', color: overtime ? '#f87171' : warning ? '#fbbf24' : isLive ? '#22d3ee' : '#a3a3a3' }}>
+            {fmtDuration(dur)}
+          </span>
+          {isLive && (
+            <span style={{ marginLeft: '5px', width: '5px', height: '5px', borderRadius: '50%', background: '#22d3ee', display: 'inline-block', verticalAlign: 'middle' }} className="animate-pulse" />
+          )}
+          {overtime && <span style={{ marginLeft: '5px', fontSize: '9px', color: '#f87171', fontWeight: '600' }}>OVER</span>}
+        </td>
+        {/* Outcome */}
+        <td style={{ padding: '11px 14px' }}>
+          <span style={{ fontSize: '11px', padding: '3px 10px', borderRadius: '20px', background: outS.bg, color: outS.text, fontWeight: '500', whiteSpace: 'nowrap' }}>
+            {outS.label}
+          </span>
+        </td>
+        {/* Clear inspector action */}
+        <td style={{ padding: '11px 14px', textAlign: 'right' }}>
+          {insp && (
+            <button onClick={() => clearQCAssignment(unit.id)} style={{ background: 'none', border: 'none', color: '#3a3a3a', cursor: 'pointer', fontSize: '12px' }} title="Remove inspector">✕</button>
+          )}
+        </td>
+      </tr>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+      {/* Header */}
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <span style={{ width: '10px', height: '10px', borderRadius: '50%', background: QC_ST?.color ?? '#ef4444', display: 'inline-block' }} className={activeUnits.length > 0 ? 'animate-pulse' : ''} />
+            <h1 style={{ fontWeight: '700', fontSize: '20px', color: '#f5f5f5', margin: 0 }}>Quality Control Board</h1>
+          </div>
+          <p style={{ fontSize: '13px', color: '#737373', margin: '4px 0 0 20px' }}>
+            {activeUnits.length} being inspected · {passedToday} passed today · {flaggedToday} flagged today
+          </p>
+        </div>
+      </div>
+
+      {/* Stat cards */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: '10px' }}>
+        {[
+          { label: 'Inspecting Now', val: activeUnits.length,  color: '#22d3ee' },
+          { label: 'Passed Today',   val: passedToday,          color: '#34d399' },
+          { label: 'Flagged Today',  val: flaggedToday,         color: '#f87171' },
+          { label: 'Avg QC Time',    val: avgQCTime !== null ? fmtDuration(avgQCTime) : '--', color: QC_ST?.color ?? '#ef4444' },
+          { label: 'Assigned',       val: activeUnits.filter(u => qcAssignments[u.id]).length + ' / ' + activeUnits.length, color: '#fbbf24' },
+        ].map(({ label, val, color }) => (
+          <div key={label} style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '10px', padding: '14px' }}>
+            <div style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.06em', color: '#5e5e5e', marginBottom: '6px' }}>{label}</div>
+            <div style={{ fontSize: typeof val === 'number' ? '26px' : '20px', fontWeight: '700', color }}>{val}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Sort bar */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        <span style={{ fontSize: '11px', color: '#5e5e5e', textTransform: 'uppercase', letterSpacing: '.06em', flexShrink: 0 }}>Sort by</span>
+        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+          {SORT_OPTS.map(({ val, label }) => (
+            <button
+              key={val}
+              onClick={() => { if (sortBy === val) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortBy(val); setSortDir('asc'); } }}
+              style={{ padding: '5px 13px', borderRadius: '20px', border: 'none', fontSize: '12px', fontWeight: '500', cursor: 'pointer', transition: 'all .12s', background: sortBy === val ? (QC_ST?.color ?? '#ef4444') : '#272727', color: sortBy === val ? 'white' : '#737373' }}
+            >
+              {label}{sortBy === val ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}
+            </button>
+          ))}
+        </div>
+        <button
+          onClick={() => setSortDir(d => d === 'asc' ? 'desc' : 'asc')}
+          style={{ marginLeft: 'auto', padding: '5px 14px', borderRadius: '20px', border: '1px solid #272727', fontSize: '12px', cursor: 'pointer', background: 'transparent', color: '#a3a3a3', flexShrink: 0 }}
+        >
+          {sortDir === 'asc' ? '↑ Ascending' : '↓ Descending'}
+        </button>
+      </div>
+
+      {/* Active inspections table */}
+      <div style={{ background: '#1a1a1a', border: `1px solid ${QC_ST?.color ?? '#ef4444'}30`, borderRadius: '12px', overflow: 'hidden' }}>
+        <div style={{ padding: '12px 16px', borderBottom: '1px solid #272727', display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#22d3ee', display: 'inline-block' }} className={activeUnits.length > 0 ? 'animate-pulse' : ''} />
+          <span style={{ fontWeight: '600', color: '#f5f5f5' }}>Active Inspections</span>
+          <span style={{ fontSize: '12px', color: '#5e5e5e' }}>({sortedActive.length})</span>
+          {activeUnits.some(u => getQCDurMins(u) > 60) && (
+            <span style={{ marginLeft: '8px', fontSize: '10px', padding: '2px 8px', borderRadius: '20px', background: '#ef444420', color: '#f87171', fontWeight: '600' }}>
+              ⚠ {activeUnits.filter(u => getQCDurMins(u) > 60).length} overtime
+            </span>
+          )}
+        </div>
+        {sortedActive.length === 0 ? (
+          <div style={{ padding: '48px', textAlign: 'center', color: '#5e5e5e', fontSize: '13px' }}>
+            <div style={{ fontSize: '28px', marginBottom: '8px', opacity: 0.3 }}>◈</div>
+            No units currently in Quality Control.
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <TableHead />
+              <tbody>
+                {sortedActive.map(unit => <UnitRow key={unit.id} unit={unit} />)}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Inspection history (collapsible) */}
+      <div>
+        <button
+          onClick={() => setShowHistory(h => !h)}
+          style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'none', border: 'none', color: '#737373', cursor: 'pointer', fontSize: '13px', padding: '4px 0' }}
+        >
+          <span style={{ display: 'inline-block', transition: 'transform .15s', transform: showHistory ? 'rotate(90deg)' : 'rotate(0deg)', fontSize: '9px' }}>▶</span>
+          Inspection History ({historyUnits.length})
+        </button>
+        {showHistory && (
+          <div style={{ marginTop: '10px', background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', overflow: 'hidden' }}>
+            {sortedHistory.length === 0 ? (
+              <div style={{ padding: '32px', textAlign: 'center', color: '#5e5e5e', fontSize: '13px' }}>No past QC inspections.</div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                  <TableHead />
+                  <tbody>
+                    {sortedHistory.map(unit => <UnitRow key={unit.id} unit={unit} />)}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Legend */}
+      <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '11px', color: '#5e5e5e', paddingTop: '4px' }}>
+        <span>Duration color: <span style={{ color: '#22d3ee' }}>■ normal</span> · <span style={{ color: '#fbbf24' }}>■ &gt;30m</span> · <span style={{ color: '#f87171' }}>■ &gt;60m overtime</span></span>
+      </div>
+
+      {/* Assign Inspector Modal */}
+      {assigningUnit && (
+        <AssignInspectorModal
+          unit={assigningUnit}
+          employees={employees}
+          current={qcAssignments[assigningUnit.id]?.inspectorName ?? ''}
+          onClose={() => setAssigningUnit(null)}
+          onSave={name => { if (name.trim()) assignQCInspector(assigningUnit.id, name.trim()); setAssigningUnit(null); }}
+        />
+      )}
+    </div>
+  );
+}
+
+function AssignInspectorModal({ unit, employees, current, onClose, onSave }) {
+  const [name, setName] = useState(current);
+  const inspectors = employees.filter(e => ['Inspector', 'QA Engineer', 'Supervisor', 'Line Lead'].includes(e.role));
+  const inp = { background: '#272727', border: '1px solid #3a3a3a', borderRadius: '8px', padding: '8px 12px', fontSize: '13px', color: '#f5f5f5', outline: 'none', width: '100%' };
+  return (
+    <Modal title={`Assign Inspector — ${unit.unitNumber}`} onClose={onClose}>
+      <div style={{ marginBottom: '16px' }}>
+        <div style={{ fontSize: '12px', color: '#737373', marginBottom: '12px' }}>
+          {unit.productType} · <span style={{ textTransform: 'capitalize' }}>{unit.priority} priority</span>
+        </div>
+        {inspectors.length > 0 && (
+          <div style={{ marginBottom: '12px' }}>
+            <div style={{ fontSize: '11px', color: '#5e5e5e', textTransform: 'uppercase', letterSpacing: '.05em', marginBottom: '8px' }}>Quick select</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              {inspectors.map(e => (
+                <button
+                  key={e.id}
+                  onClick={() => setName(e.name)}
+                  style={{ padding: '5px 12px', borderRadius: '20px', border: `1px solid ${name === e.name ? '#ef4444' : '#272727'}`, background: name === e.name ? '#ef444420' : '#272727', color: name === e.name ? '#f87171' : '#737373', fontSize: '12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <span style={{ width: '18px', height: '18px', borderRadius: '4px', background: '#ef444420', color: '#f87171', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '9px', fontWeight: '700' }}>
+                    {e.name.charAt(0).toUpperCase()}
+                  </span>
+                  {e.name}
+                  {e.status === 'clocked_in' && <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#10b981', display: 'inline-block' }} />}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <Field label="Or type a name">
+          <input
+            autoFocus
+            value={name}
+            onChange={e => setName(e.target.value)}
+            placeholder="Inspector name…"
+            list="insp-list"
+            style={inp}
+          />
+          <datalist id="insp-list">
+            {employees.map(e => <option key={e.id} value={e.name} />)}
+          </datalist>
+        </Field>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', paddingTop: '8px', borderTop: '1px solid #272727' }}>
+        <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', color: '#737373', cursor: 'pointer', fontSize: '13px', padding: '8px 12px' }}>Cancel</button>
+        <Btn onClick={() => onSave(name)} disabled={!name.trim()}>Assign Inspector</Btn>
+      </div>
+    </Modal>
+  );
+}
+
+// ─── Quality Log ─────────────────────────────────────────────────────────────
+function QualityLog() {
+  const { units, qualityIssues, addQualityIssue, updateQualityIssue, deleteQualityIssue } = useERP();
+  const [showAdd, setShowAdd] = useState(false);
+  const [editIssue, setEditIssue] = useState(null);
+  const [sortBy, setSortBy] = useState('date');
+  const [sortDir, setSortDir] = useState('desc');
+  const [filterStatus, setFilterStatus] = useState('all');
+  const [search, setSearch] = useState('');
+
+  function toggleSort(col) {
+    if (sortBy === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
+    else { setSortBy(col); setSortDir('asc'); }
+  }
+
+  const counts = useMemo(() => {
+    const c = { all: qualityIssues.length, open: 0, in_progress: 0, resolved: 0, closed: 0 };
+    for (const q of qualityIssues) { if (c[q.status] !== undefined) c[q.status]++; }
+    return c;
+  }, [qualityIssues]);
+
+  const sorted = useMemo(() => {
+    let list = qualityIssues;
+    if (filterStatus !== 'all') list = list.filter(q => q.status === filterStatus);
+    if (search.trim()) {
+      const s = search.toLowerCase();
+      list = list.filter(q =>
+        q.serialNumber.toLowerCase().includes(s) ||
+        q.rev.toLowerCase().includes(s) ||
+        (q.unitNumber || '').toLowerCase().includes(s) ||
+        (q.description || '').toLowerCase().includes(s)
+      );
+    }
+    return [...list].sort((a, b) => {
+      const va = (a[sortBy] || '').toString().toLowerCase();
+      const vb = (b[sortBy] || '').toString().toLowerCase();
+      if (va < vb) return sortDir === 'asc' ? -1 : 1;
+      if (va > vb) return sortDir === 'asc' ? 1 : -1;
+      return 0;
+    });
+  }, [qualityIssues, sortBy, sortDir, filterStatus, search]);
+
+  const STATUS_COLORS = {
+    open:        { bg: '#ef444420', text: '#f87171' },
+    in_progress: { bg: '#f59e0b20', text: '#fbbf24' },
+    resolved:    { bg: '#5a5a5a20', text: '#60a5fa' },
+    closed:      { bg: '#10b98120', text: '#34d399' },
+  };
+
+  // Sortable column header helper
+  const thSort = (col, label) => {
+    const active = sortBy === col;
+    return (
+      <th
+        key={col}
+        onClick={() => toggleSort(col)}
+        style={{ textAlign: 'left', padding: '11px 14px', fontWeight: '500', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.06em', borderBottom: '1px solid #272727', cursor: 'pointer', userSelect: 'none', whiteSpace: 'nowrap', color: active ? '#f5f5f5' : '#5e5e5e', background: active ? '#27272760' : 'transparent' }}
+      >
+        {label}&nbsp;
+        <span style={{ color: active ? '#f97316' : '#3a3a3a' }}>
+          {active ? (sortDir === 'asc' ? '↑' : '↓') : '↕'}
+        </span>
+      </th>
+    );
+  };
+
+  const thPlain = (label, right) => (
+    <th key={label} style={{ textAlign: right ? 'right' : 'left', padding: '11px 14px', fontWeight: '500', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.06em', borderBottom: '1px solid #272727', color: '#5e5e5e', whiteSpace: 'nowrap' }}>
+      {label}
+    </th>
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+      {/* Header */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
+        <div>
+          <h1 style={{ fontWeight: '700', fontSize: '20px', color: '#f5f5f5', margin: '0 0 4px' }}>Quality Issues Log</h1>
+          <p style={{ fontSize: '13px', color: '#737373', margin: 0 }}>
+            {counts.open} open &middot; {counts.in_progress} in progress &middot; {counts.resolved} resolved &middot; {counts.closed} closed
+          </p>
+        </div>
+        <Btn onClick={() => setShowAdd(true)}>+ Log Issue</Btn>
+      </div>
+
+      {/* Filter bar */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+          {[['all','All'], ['open','Open'], ['in_progress','In Progress'], ['resolved','Resolved'], ['closed','Closed']].map(([val, label]) => (
+            <button
+              key={val}
+              onClick={() => setFilterStatus(val)}
+              style={{ padding: '5px 12px', borderRadius: '20px', border: 'none', fontSize: '12px', fontWeight: '500', cursor: 'pointer', transition: 'all .12s', background: filterStatus === val ? '#f97316' : '#272727', color: filterStatus === val ? 'white' : '#737373' }}
+            >
+              {label} ({counts[val] ?? 0})
+            </button>
+          ))}
+        </div>
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="Search serial #, rev, description…"
+          style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '8px', padding: '7px 12px', fontSize: '12px', color: '#f5f5f5', outline: 'none', width: '270px' }}
+        />
+      </div>
+
+      {/* Summary cards */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(140px,1fr))', gap: '10px' }}>
+        {[
+          { label: 'Total Logged',  val: counts.all,         color: '#f97316' },
+          { label: 'Open',          val: counts.open,         color: '#f87171' },
+          { label: 'In Progress',   val: counts.in_progress,  color: '#fbbf24' },
+          { label: 'Resolved',      val: counts.resolved,     color: '#60a5fa' },
+          { label: 'Closed',        val: counts.closed,       color: '#34d399' },
+        ].map(({ label, val, color }) => (
+          <div key={label} style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '10px', padding: '14px' }}>
+            <div style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '.06em', color: '#5e5e5e', marginBottom: '6px' }}>{label}</div>
+            <div style={{ fontSize: '26px', fontWeight: '700', color }}>{val}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Table */}
+      <div style={{ background: '#1a1a1a', border: '1px solid #272727', borderRadius: '12px', overflow: 'hidden' }}>
+        {sorted.length === 0 ? (
+          <div style={{ padding: '64px', textAlign: 'center', color: '#5e5e5e', fontSize: '13px' }}>
+            <div style={{ fontSize: '32px', marginBottom: '10px' }}>◈</div>
+            {qualityIssues.length === 0
+              ? 'No quality issues logged yet. Click "+ Log Issue" to begin.'
+              : 'No issues match the current filter or search.'}
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <thead>
+                <tr style={{ background: '#111111' }}>
+                  {thSort('serialNumber', 'Serial #')}
+                  {thSort('rev', 'Rev')}
+                  {thSort('date', 'Date')}
+                  {thPlain('Unit #')}
+                  {thPlain('Type')}
+                  {thPlain('Description')}
+                  {thPlain('Status')}
+                  {thPlain('Actions', true)}
+                </tr>
+              </thead>
+              <tbody>
+                {sorted.map((q, i) => {
+                  const sc = STATUS_COLORS[q.status] ?? STATUS_COLORS.open;
+                  return (
+                    <tr
+                      key={q.id}
+                      style={{ borderBottom: '1px solid #141414', background: i % 2 === 0 ? 'transparent' : '#161616' }}
+                    >
+                      {/* Serial # — primary identifier, highlighted */}
+                      <td style={{ padding: '11px 14px', fontWeight: '700', color: '#f97316', fontFamily: 'monospace', fontSize: '13px', whiteSpace: 'nowrap' }}>
+                        {q.serialNumber}
+                      </td>
+                      {/* Rev */}
+                      <td style={{ padding: '11px 14px', fontFamily: 'monospace', fontWeight: '600', color: '#a3a3a3', whiteSpace: 'nowrap' }}>
+                        {q.rev}
+                      </td>
+                      {/* Date */}
+                      <td style={{ padding: '11px 14px', color: '#737373', whiteSpace: 'nowrap' }}>
+                        {new Date(q.date + 'T12:00:00').toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}
+                      </td>
+                      {/* Unit # */}
+                      <td style={{ padding: '11px 14px', color: '#737373' }}>
+                        {q.unitNumber || <span style={{ color: '#3a3a3a' }}>—</span>}
+                      </td>
+                      {/* Issue type */}
+                      <td style={{ padding: '11px 14px', whiteSpace: 'nowrap' }}>
+                        <span style={{ fontSize: '10px', padding: '2px 8px', borderRadius: '4px', background: '#272727', color: '#a3a3a3' }}>
+                          {q.issueType}
+                        </span>
+                      </td>
+                      {/* Description */}
+                      <td style={{ padding: '11px 14px', color: '#a3a3a3', maxWidth: '280px' }}>
+                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={q.description}>
+                          {q.description || <span style={{ color: '#3a3a3a' }}>—</span>}
+                        </div>
+                        {q.notes && (
+                          <div style={{ fontSize: '11px', color: '#5e5e5e', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={q.notes}>
+                            ↳ {q.notes}
+                          </div>
+                        )}
+                      </td>
+                      {/* Status */}
+                      <td style={{ padding: '11px 14px', whiteSpace: 'nowrap' }}>
+                        <span style={{ fontSize: '11px', padding: '3px 10px', borderRadius: '20px', background: sc.bg, color: sc.text, fontWeight: '500', textTransform: 'capitalize' }}>
+                          {q.status.replace('_', ' ')}
+                        </span>
+                      </td>
+                      {/* Actions */}
+                      <td style={{ padding: '11px 14px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <span style={{ display: 'inline-flex', gap: '6px' }}>
+                          <Btn small outline color="#5e5e5e" onClick={() => setEditIssue(q)}>Edit</Btn>
+                          <Btn small outline color="#ef4444" onClick={() => { if (confirm('Delete this issue?')) deleteQualityIssue(q.id); }}>×</Btn>
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Table footer with count */}
+        {sorted.length > 0 && (
+          <div style={{ padding: '10px 14px', borderTop: '1px solid #272727', fontSize: '11px', color: '#5e5e5e', display: 'flex', justifyContent: 'space-between' }}>
+            <span>Showing {sorted.length} of {qualityIssues.length} issue{qualityIssues.length !== 1 ? 's' : ''}</span>
+            <span style={{ color: '#3a3a3a' }}>Sorted by <span style={{ color: '#737373' }}>{sortBy === 'serialNumber' ? 'Serial #' : sortBy === 'rev' ? 'Rev' : 'Date'}</span> ({sortDir === 'asc' ? 'A→Z' : 'Z→A'})</span>
+          </div>
+        )}
+      </div>
+
+      {(showAdd || editIssue) && (
+        <QualityIssueModal
+          initial={editIssue}
+          units={units}
+          onClose={() => { setShowAdd(false); setEditIssue(null); }}
+          onSave={data => {
+            if (editIssue) updateQualityIssue(editIssue.id, data);
+            else addQualityIssue(data);
+            setShowAdd(false); setEditIssue(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function QualityIssueModal({ initial, units, onClose, onSave }) {
+  const today = new Date().toISOString().split('T')[0];
+  const [form, setForm] = useState(initial ? {
+    serialNumber: initial.serialNumber,
+    rev:          initial.rev,
+    date:         initial.date,
+    unitNumber:   initial.unitNumber || '',
+    issueType:    initial.issueType,
+    description:  initial.description,
+    status:       initial.status,
+    notes:        initial.notes || '',
+  } : {
+    serialNumber: '', rev: '', date: today, unitNumber: '',
+    issueType: 'Defect', description: '', status: 'open', notes: '',
+  });
+  const [err, setErr] = useState('');
+  const f = (key, val) => setForm(p => ({ ...p, [key]: val }));
+  const inp = { background: '#272727', border: '1px solid #3a3a3a', borderRadius: '8px', padding: '7px 12px', fontSize: '13px', color: '#f5f5f5', outline: 'none', width: '100%' };
+
+  function sub(e) {
+    e.preventDefault();
+    if (!form.serialNumber.trim()) { setErr('Serial number is required.'); return; }
+    if (!form.rev.trim()) { setErr('Revision (Rev) is required.'); return; }
+    if (!form.date) { setErr('Date is required.'); return; }
+    onSave(form);
+  }
+
+  return (
+    <Modal title={initial ? 'Edit Quality Issue' : 'Log Quality Issue'} onClose={onClose} wide>
+      <form onSubmit={sub}>
+        {/* Primary identifiers row */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px', marginBottom: '12px' }}>
+          <Field label="Serial Number *">
+            <input autoFocus value={form.serialNumber} onChange={e => f('serialNumber', e.target.value)} placeholder="e.g. SN-00142" style={inp} />
+          </Field>
+          <Field label="Rev *">
+            <input value={form.rev} onChange={e => f('rev', e.target.value)} placeholder="e.g. A, B, Rev 2" style={inp} />
+          </Field>
+          <Field label="Date *">
+            <input type="date" value={form.date} onChange={e => f('date', e.target.value)} style={inp} />
+          </Field>
+        </div>
+
+        {/* Secondary fields row */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px', marginBottom: '12px' }}>
+          <Field label="Unit # (optional)">
+            <input value={form.unitNumber} onChange={e => f('unitNumber', e.target.value)} placeholder="e.g. PN-001" list="qi-unit-list" style={inp} />
+            <datalist id="qi-unit-list">
+              {units.map(u => <option key={u.id} value={u.unitNumber} />)}
+            </datalist>
+          </Field>
+          <Field label="Issue Type">
+            <select value={form.issueType} onChange={e => f('issueType', e.target.value)} style={inp}>
+              {['Defect', 'Non-conformance', 'Rework Required', 'Cosmetic', 'Functional', 'Software', 'Documentation', 'Other'].map(t => <option key={t}>{t}</option>)}
+            </select>
+          </Field>
+          <Field label="Status">
+            <select value={form.status} onChange={e => f('status', e.target.value)} style={inp}>
+              <option value="open">Open</option>
+              <option value="in_progress">In Progress</option>
+              <option value="resolved">Resolved</option>
+              <option value="closed">Closed</option>
+            </select>
+          </Field>
+        </div>
+
+        <Field label="Description">
+          <textarea value={form.description} onChange={e => f('description', e.target.value)} placeholder="Describe the quality issue in detail…" rows={3} style={{ ...inp, resize: 'vertical' }} />
+        </Field>
+        <Field label="Notes / Resolution">
+          <textarea value={form.notes} onChange={e => f('notes', e.target.value)} placeholder="Root cause, corrective action, resolution steps…" rows={2} style={{ ...inp, resize: 'vertical' }} />
+        </Field>
+
+        {err && <p style={{ color: '#f87171', fontSize: '12px', margin: '0 0 10px' }}>{err}</p>}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px', paddingTop: '8px', borderTop: '1px solid #272727' }}>
+          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', color: '#737373', cursor: 'pointer', fontSize: '13px', padding: '8px 12px' }}>Cancel</button>
+          <Btn>{initial ? 'Save Changes' : 'Log Issue'}</Btn>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+// ─── App Shell ────────────────────────────────────────────────────────────────
+const NAV = [
+  { id: 'dashboard', label: 'Dashboard' },
+  { id: 'floor', label: 'Production Floor' },
+  { id: 'clock', label: 'Clock System' },
+  { id: 'analytics', label: 'Analytics' },
+  { id: 'quality', label: 'Quality Log' },
+  { id: 'qcboard', label: 'QC Board' },
+];
+
+function AppContent() {
+  const [page, setPage] = useState('dashboard');
+  const { now, units, employees, clearAll } = useERP();
+  const active = units.filter(u => u.status === 'in_progress').length;
+  const clocked = employees.filter(e => e.status === 'clocked_in').length;
+
+  return (
+    <div style={{ minHeight: '100vh' }}>
+      {/* Navbar */}
+      <header style={{ background: '#1a1a1a', borderBottom: '1px solid #272727', position: 'sticky', top: 0, zIndex: 40 }}>
+        <div style={{ maxWidth: '1600px', margin: '0 auto', padding: '0 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: '54px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div style={{ width: '30px', height: '30px', borderRadius: '8px', background: 'linear-gradient(135deg,#3a3a3a,#555555)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: '700', fontSize: '10px' }}>ERP</div>
+            <span style={{ fontWeight: '700', fontSize: '15px', letterSpacing: '-.02em' }}>Bolt Production Flow</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
+            <div style={{ display: 'flex', gap: '14px', fontSize: '11px', color: '#737373' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#5a5a5a', display: 'inline-block' }} className="animate-pulse" />
+                {active} active
+              </span>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#10b981', display: 'inline-block' }} className="animate-pulse" />
+                {clocked} on floor
+              </span>
+            </div>
+            <span style={{ fontFamily: 'monospace', fontSize: '13px', color: '#e5e5e5' }}>
+              <span style={{ color: '#5e5e5e' }}>{now.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} </span>
+              {now.toLocaleTimeString()}
+            </span>
+            <button
+              onClick={() => { if (confirm('Reset all data?')) clearAll(); }}
+              style={{ background: '#272727', border: 'none', color: '#737373', padding: '5px 12px', borderRadius: '7px', cursor: 'pointer', fontSize: '12px' }}
+            >Reset</button>
+          </div>
+        </div>
+      </header>
+
+      {/* Tabs */}
+      <nav style={{ background: '#1a1a1a', borderBottom: '1px solid #272727' }}>
+        <div style={{ maxWidth: '1600px', margin: '0 auto', padding: '0 24px', display: 'flex', gap: '2px' }}>
+          {NAV.map(n => (
+            <button
+              key={n.id}
+              onClick={() => setPage(n.id)}
+              style={{ padding: '10px 16px', fontSize: '13px', fontWeight: '500', background: 'none', border: 'none', cursor: 'pointer', borderBottom: page === n.id ? '2px solid #5a5a5a' : '2px solid transparent', color: page === n.id ? '#f5f5f5' : '#737373', marginBottom: '-1px', transition: 'color .15s' }}
+            >
+              {n.label}
+            </button>
+          ))}
+        </div>
+      </nav>
+
+      {/* Content */}
+      <main style={{ maxWidth: '1600px', margin: '0 auto', padding: '24px' }}>
+        {page === 'dashboard' && <Dashboard setPage={setPage} />}
+        {page === 'floor' && <ProductionFloor />}
+        {page === 'clock' && <ClockSystem />}
+        {page === 'analytics' && <Analytics />}
+        {page === 'quality' && <QualityLog />}
+        {page === 'qcboard' && <QCBoard />}
+      </main>
+    </div>
+  );
+}
+
+function App() {
+  return (
+    <ERPProvider>
+      <AppContent />
+    </ERPProvider>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App />);
+</script>
+<script>
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
